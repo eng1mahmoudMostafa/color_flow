@@ -26,7 +26,10 @@ let cached: AdProvider | null = null;
 
 export function getAdProvider(): AdProvider {
   if (cached) return cached;
-  const key = process.env.AD_PROVIDER ?? "demo";
+  // An env var that exists but is empty (common when a host dashboard stores
+  // an empty string) must fall back to the demo provider instead of throwing.
+  const configured = (process.env.AD_PROVIDER || "").trim().toLowerCase();
+  const key = configured || "demo";
   const factory = providers[key];
   if (!factory) {
     throw new Error(`Unknown AD_PROVIDER "${key}". Available: ${Object.keys(providers).join(", ")}`);
