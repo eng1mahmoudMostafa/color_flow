@@ -62,6 +62,8 @@ export function AdModal({ open, onClose, onComplete }: AdModalProps) {
   const [muted, setMuted] = useState(true);
   const [ads, setAds] = useState<Ad[]>([]);
   const [videoEnded, setVideoEnded] = useState(false);
+  /** Bumped by "Try again" to restart the whole ad-session flow. */
+  const [attempt, setAttempt] = useState(0);
 
   const allAds: Ad[] = useMemo(() => [...ads, YOUR_AD], [ads]);
   const currentAd: Ad | undefined = allAds[currentIndex];
@@ -111,6 +113,13 @@ export function AdModal({ open, onClose, onComplete }: AdModalProps) {
       if (cancelled) return;
       setAds(list);
       setAdSessionId(sessionId);
+      if (!sessionId) {
+        // Without a server-issued ad session the 24-hour unlock can never be
+        // verified, so say so instead of running a countdown that dead-ends.
+        setError("The ad could not start. Please close this window and try again. — مش قادر أشغّل الإعلان، جرب تاني.");
+        setPhase("error");
+        return;
+      }
       // Set the countdown BEFORE entering "playing" (same React batch) so the
       // remaining===0 advance guard below never fires spuriously.
       setRemaining(list[0]?.durationSeconds ?? YOUR_AD.durationSeconds);
@@ -118,7 +127,7 @@ export function AdModal({ open, onClose, onComplete }: AdModalProps) {
     })();
 
     return () => { cancelled = true; };
-  }, [open]);
+  }, [open, attempt]);
 
   const verifyCompletion = useCallback(async () => {
     setPhase("verifying");
@@ -295,7 +304,7 @@ export function AdModal({ open, onClose, onComplete }: AdModalProps) {
               <div className="mt-3 space-y-2">
                 <div className="text-center text-sm text-red-600 dark:text-red-400">{error}</div>
                 <div className="text-center">
-                  <button onClick={() => { setCurrentIndex(0); setRemaining(allAds[0]?.durationSeconds ?? 15); setPhase("playing"); }} className="px-4 py-1.5 text-sm rounded-full bg-blue-600 text-white hover:bg-blue-700">
+                  <button onClick={() => { setCurrentIndex(0); setRemaining(allAds[0]?.durationSeconds ?? 15); setAttempt((a) => a + 1); }} className="px-4 py-1.5 text-sm rounded-full bg-blue-600 text-white hover:bg-blue-700">
                     {t.tryAgain}
                   </button>
                 </div>
