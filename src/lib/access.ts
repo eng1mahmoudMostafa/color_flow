@@ -1,9 +1,16 @@
 import "server-only";
-import { prisma } from "@/lib/db";
+import { createHmac, timingSafeEqual } from "crypto";
+import { cookies } from "next/headers";
 import { stableHash } from "@/lib/session";
 import { logEvent } from "@/lib/events";
 
 export const ACCESS_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours — server clock only.
+
+/** Signed, HTTP-only cookie that carries the 24-hour copy grant. */
+export const ACCESS_COOKIE = "cf_access";
+
+const SECRET =
+  process.env.AUTH_SECRET ?? "colorflow-dev-secret-do-not-use-in-production";
 
 export type AccessState = {
   unlocked: boolean;
@@ -13,92 +20,106 @@ export type AccessState = {
   remainingMs: number;
 };
 
+function sign(payload: string): string {
+  return createHmac("sha256", SECRET).update(payload).digest("hex").slice(0, 32);
+}
+
+/** `<expiresAtMs>.<guestHash>.<hmac>` — every part is verified on read. */
+function buildToken(expiresAtMs: number, sessionToken: string): string {
+  const payload = `${expiresAtMs}.${stableHash(sessionToken)}`;
+  return `${payload}.${sign(payload)}`;
+}
+
+function readToken(
+  token: string,
+  sessionToken: string
+): { expiresAt: number } | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [exp, guestHash, signature] = parts;
+  const expected = sign(`${exp}.${guestHash}`);
+  if (signature.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  // The grant only counts for the guest session that earned it.
+  if (guestHash !== stableHash(sessionToken)) return null;
+  const expiresAt = Number(exp);
+  if (!Number.isFinite(expiresAt)) return null;
+  return { expiresAt };
+}
+
+function toState(
+  expiresAtMs: number,
+  source: "user" | "guest",
+  now: number
+): AccessState {
+  return {
+    unlocked: true,
+    source,
+    grantedAt: new Date(expiresAtMs - ACCESS_DURATION_MS).toISOString(),
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    remainingMs: Math.max(0, expiresAtMs - now),
+  };
+}
+
+const LOCKED: AccessState = {
+  unlocked: false,
+  source: null,
+  grantedAt: null,
+  expiresAt: null,
+  remainingMs: 0,
+};
+
 /**
  * Server-side source of truth for copy access.
- * Verifies `currentServerTime < expiresAt` against the AccessSession record.
- * Never consults client clocks, localStorage, or client-provided timestamps.
+ *
+ * The grant lives in an HMAC-signed, HTTP-only cookie instead of a database
+ * row: the signature is computed with the server secret, so a visitor cannot
+ * forge or extend it, and the expiry is always compared against the server
+ * clock. This keeps the 24-hour unlock working even when the database is
+ * unreachable.
  */
 export async function getAccessState(params: {
   sessionToken: string | null;
   userId?: string | null;
 }): Promise<AccessState> {
-  const now = new Date();
+  if (!params.sessionToken) return LOCKED;
 
-  if (params.userId) {
-    const record = await prisma.accessSession.findFirst({
-      where: { userId: params.userId, expiresAt: { gt: now } },
-      orderBy: { expiresAt: "desc" },
-    });
-    if (record) return toState(record, "user", now);
-  }
+  const store = await cookies();
+  const raw = store.get(ACCESS_COOKIE)?.value;
+  if (!raw) return LOCKED;
 
-  if (params.sessionToken) {
-    const hashed = stableHash(params.sessionToken);
-    const record = await prisma.accessSession.findFirst({
-      where: { sessionToken: hashed, expiresAt: { gt: now } },
-      orderBy: { expiresAt: "desc" },
-    });
-    if (record) return toState(record, "guest", now);
-  }
+  const parsed = readToken(raw, params.sessionToken);
+  if (!parsed) return LOCKED;
 
-  return {
-    unlocked: false,
-    source: null,
-    grantedAt: null,
-    expiresAt: null,
-    remainingMs: 0,
-  };
-}
+  const now = Date.now();
+  if (parsed.expiresAt <= now) return LOCKED;
 
-function toState(
-  record: { grantedAt: Date; expiresAt: Date },
-  source: "user" | "guest",
-  now: Date
-): AccessState {
-  return {
-    unlocked: true,
-    source,
-    grantedAt: record.grantedAt.toISOString(),
-    expiresAt: record.expiresAt.toISOString(),
-    remainingMs: Math.max(0, record.expiresAt.getTime() - now.getTime()),
-  };
+  return toState(parsed.expiresAt, params.userId ? "user" : "guest", now);
 }
 
 /**
- * Grants 24-hour copy access. `expiresAt = server now + 24h`.
- * The sessionToken is stored hashed — a leaked DB row cannot be replayed elsewhere.
+ * Grants 24-hour copy access: `expiresAt = server now + 24h`, signed into the
+ * access cookie. Callable only from a Route Handler (it writes a cookie).
  */
 export async function grantAccess(params: {
   sessionToken: string;
   userId?: string | null;
 }): Promise<AccessState> {
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + ACCESS_DURATION_MS);
+  const now = Date.now();
+  const expiresAt = now + ACCESS_DURATION_MS;
 
-  // Extend an existing active grant instead of stacking rows.
-  const existing = await prisma.accessSession.findFirst({
-    where: {
-      sessionToken: stableHash(params.sessionToken),
-      expiresAt: { gt: now },
-    },
-    orderBy: { expiresAt: "desc" },
+  const store = await cookies();
+  store.set(ACCESS_COOKIE, buildToken(expiresAt, params.sessionToken), {
+    httpOnly: true,
+    sameSite: "lax",
+    secure:
+      process.env.COOKIE_SECURE === "true" ||
+      (process.env.COOKIE_SECURE !== "false" && process.env.NODE_ENV === "production"),
+    maxAge: Math.floor(ACCESS_DURATION_MS / 1000),
+    path: "/",
   });
-
-  const record = existing
-    ? await prisma.accessSession.update({
-        where: { id: existing.id },
-        data: { userId: params.userId ?? existing.userId, expiresAt },
-      })
-    : await prisma.accessSession.create({
-        data: {
-          sessionToken: stableHash(params.sessionToken),
-          userId: params.userId ?? null,
-          grantedAt: now,
-          expiresAt,
-        },
-      });
 
   await logEvent("access_granted", { source: params.userId ? "user" : "guest" });
 
-  return toState(record, params.userId ? "user" : "guest", now);
+  return toState(expiresAt, params.userId ? "user" : "guest", now);
 }

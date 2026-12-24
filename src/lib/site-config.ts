@@ -12,12 +12,16 @@ export const SITE_NAME = "ColorFlow";
 function resolveSiteUrl(): string {
   const raw = (process.env.NEXT_PUBLIC_SITE_URL || "").trim();
   const netlify = (process.env.URL || "").trim(); // injected by Netlify at build time
+  const vercel = (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "").trim(); // injected by Vercel
+  const vercelUrl = vercel ? (vercel.startsWith("http") ? vercel : `https://${vercel}`) : "";
   const candidate =
     raw && raw !== "undefined" && raw.startsWith("http")
       ? raw
       : netlify && netlify.startsWith("http")
         ? netlify
-        : "https://colorflow.app";
+        : vercelUrl && vercelUrl.startsWith("http")
+          ? vercelUrl
+          : "https://color-flow-chi.vercel.app";
   // Normalise: no trailing slash, so `${SITE_URL}/path` is always correct.
   return candidate.replace(/\/+$/, "");
 }
