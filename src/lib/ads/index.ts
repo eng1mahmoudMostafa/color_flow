@@ -3,7 +3,8 @@ import { DemoAdProvider } from "./demo-provider";
 import type { AdProvider } from "./types";
 
 export * from "./types";
-export { DemoAdProvider, DEMO_AD_DURATION_SECONDS } from "./demo-provider";
+export { DemoAdProvider, DEMO_AD_DURATION_SECONDS, readAdSession } from "./demo-provider";
+export type { AdSessionToken } from "./demo-provider";
 
 /**
  * Provider registry. `AD_PROVIDER=demo` (development) uses the simulated

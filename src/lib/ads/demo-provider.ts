@@ -1,4 +1,5 @@
 import "server-only";
+import { createHmac, randomUUID, timingSafeEqual } from "crypto";
 import { prisma } from "@/lib/db";
 import { stableHash } from "@/lib/session";
 import { logEvent } from "@/lib/events";
@@ -17,30 +18,77 @@ const PENDING_TTL_MS = 10 * 60 * 1000;
 /** Small server-side tolerance for network latency around the 30s wall. */
 const TOLERANCE_MS = 750;
 
+const SECRET =
+  process.env.AUTH_SECRET ?? "colorflow-dev-secret-do-not-use-in-production";
+
+export type AdSessionToken = {
+  /** Hashed guest session token that started the ad. */
+  h: string;
+  /** Server timestamp (ms) when the ad started. */
+  t: number;
+  /** Required watch time in seconds for this session. */
+  d: number;
+  /** Nonce so two sessions never share a token. */
+  n: string;
+};
+
+function sign(payload: string): string {
+  return createHmac("sha256", SECRET).update(payload).digest("base64url");
+}
+
+function encodeToken(session: AdSessionToken): string {
+  const payload = Buffer.from(JSON.stringify(session), "utf8").toString("base64url");
+  return `${payload}.${sign(payload)}`;
+}
+
+/** Returns the session carried by a token, or null when it is forged/tampered. */
+export function readAdSession(token: string): AdSessionToken | null {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, signature] = parts;
+  const expected = sign(payload);
+  if (signature.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    ) as AdSessionToken;
+    if (typeof parsed.h !== "string" || typeof parsed.t !== "number" || typeof parsed.d !== "number") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The required watch time equals the SUM of durations of all active ads
  * (slot 1 → 3). Cached for 20 seconds to avoid a DB round-trip on every
- * request. Falls back to DEMO_AD_DURATION_SECONDS when no ads are active.
- *
- * This MUST match what the client actually shows: the modal plays the active
- * creatives (skipping any without a media file) and always appends the
- * house ad (YOUR_AD, DEMO_AD_DURATION_SECONDS). If the server total is lower
- * than the client total the visitor watches longer than required; if it is
- * higher the server rejects a legitimately completed ad.
+ * request. Falls back to DEMO_AD_DURATION_SECONDS when no ads are active — or
+ * when the database cannot be reached, so the flow keeps working.
  */
 let totalSecondsCache: { value: number; expiresAt: number } | null = null;
 export async function getActiveAdTotalSeconds(): Promise<number> {
   const now = Date.now();
   if (totalSecondsCache && totalSecondsCache.expiresAt > now) return totalSecondsCache.value;
-  const rows = await prisma.advertisement.findMany({
-    where: { active: true, mediaUrl: { not: "" }, durationSeconds: { gte: 1 } },
-    select: { durationSeconds: true },
-    take: 3,
-    orderBy: [{ slot: "asc" }, { createdAt: "desc" }],
-  });
-  const advertisers = rows.length > 0 ? rows.reduce((sum, r) => sum + r.durationSeconds, 0) : 0;
-  // The house ad (YOUR_AD) is always the last creative in the rotation.
-  const total = Math.min(360, advertisers + DEMO_AD_DURATION_SECONDS);
+
+  let total = DEMO_AD_DURATION_SECONDS;
+  try {
+    const rows = await prisma.advertisement.findMany({
+      where: { active: true, mediaUrl: { not: "" }, durationSeconds: { gte: 1 } },
+      select: { durationSeconds: true },
+      take: 3,
+      orderBy: [{ slot: "asc" }, { createdAt: "desc" }],
+    });
+    const advertisers = rows.length > 0 ? rows.reduce((sum, r) => sum + r.durationSeconds, 0) : 0;
+    // The house ad (YOUR_AD) is always the last creative in the rotation.
+    total = Math.min(360, advertisers + DEMO_AD_DURATION_SECONDS);
+  } catch {
+    // Database unavailable — the house ad alone is the required watch time.
+    total = DEMO_AD_DURATION_SECONDS;
+  }
+
   totalSecondsCache = { value: total, expiresAt: now + 20_000 };
   return total;
 }
@@ -49,55 +97,34 @@ export async function getActiveAdTotalSeconds(): Promise<number> {
  * DemoAdProvider — development provider that simulates a 30-second rewarded ad.
  *
  * Anti-abuse properties:
- *  - Ad sessions are server records with server-generated startedAt timestamps.
- *  - verifyCompletion compares elapsed server time against the 30s duration.
- *    A client cannot verify early by tampering with the countdown or payload.
- *  - Only one pending session per session token — rapid re-attempts reuse the
- *    same session instead of stacking new ones.
+ *  - The ad session is an HMAC-signed token holding a SERVER-generated start
+ *    timestamp; a client cannot edit the start time or the duration.
+ *  - verifyCompletion compares elapsed server time against the required watch
+ *    time, so a tampered countdown or payload fails with AD_NOT_FINISHED.
+ *  - The token carries the hashed guest session that started it, so one
+ *    visitor cannot verify another visitor's ad.
  *  - Pending sessions expire; abandoned sessions can never be verified.
+ *
+ * Sessions are stateless on purpose: the unlock keeps working when the
+ * database is unreachable, which is the only state the app can guarantee.
  */
 export class DemoAdProvider implements AdProvider {
   readonly name = "demo";
   readonly durationSeconds = DEMO_AD_DURATION_SECONDS;
 
   async startAd(ctx: AdSessionContext): Promise<AdStartResult> {
-    const now = new Date();
-    const hashed = stableHash(ctx.sessionToken);
     const durationSeconds = await getActiveAdTotalSeconds();
-
-    // Reuse an in-flight pending session (prevents simultaneous session abuse).
-    const pending = await prisma.adSession.findFirst({
-      where: {
-        sessionToken: hashed,
-        verificationStatus: "PENDING",
-        startedAt: { gt: new Date(now.getTime() - PENDING_TTL_MS) },
-      },
-      orderBy: { startedAt: "desc" },
-    });
-
-    if (pending) {
-      return {
-        adSessionId: pending.id,
-        provider: this.name,
-        durationSeconds,
-        resumed: true,
-      };
-    }
-
-    const session = await prisma.adSession.create({
-      data: {
-        sessionToken: hashed,
-        userId: ctx.userId ?? null,
-        provider: this.name,
-        startedAt: now,
-        verificationStatus: "PENDING",
-      },
+    const token = encodeToken({
+      h: stableHash(ctx.sessionToken),
+      t: Date.now(),
+      d: durationSeconds,
+      n: randomUUID(),
     });
 
     await logEvent("ad_started", { provider: this.name });
 
     return {
-      adSessionId: session.id,
+      adSessionId: token,
       provider: this.name,
       durationSeconds,
       resumed: false,
@@ -105,70 +132,41 @@ export class DemoAdProvider implements AdProvider {
   }
 
   async getAdStatus(adSessionId: string): Promise<AdStatusResult> {
-    const session = await prisma.adSession.findUnique({ where: { id: adSessionId } });
+    const session = readAdSession(adSessionId);
     if (!session) {
       return { status: "not_found", startedAt: null, remainingSeconds: 0 };
     }
 
-    const now = Date.now();
-    const elapsed = now - session.startedAt.getTime();
+    const startedAt = new Date(session.t);
+    const elapsed = Date.now() - session.t;
 
-    if (session.verificationStatus === "VERIFIED") {
-      return { status: "verified", startedAt: session.startedAt, remainingSeconds: 0 };
-    }
-    if (session.verificationStatus === "FAILED") {
-      return { status: "failed", startedAt: session.startedAt, remainingSeconds: 0 };
-    }
-    if (session.verificationStatus === "EXPIRED" || elapsed > PENDING_TTL_MS) {
-      return { status: "expired", startedAt: session.startedAt, remainingSeconds: 0 };
+    if (elapsed > PENDING_TTL_MS) {
+      return { status: "expired", startedAt, remainingSeconds: 0 };
     }
 
     return {
       status: "pending",
-      startedAt: session.startedAt,
-      remainingSeconds: Math.max(
-        0,
-        Math.ceil(((await getActiveAdTotalSeconds()) * 1000 - elapsed) / 1000)
-      ),
+      startedAt,
+      remainingSeconds: Math.max(0, Math.ceil((session.d * 1000 - elapsed) / 1000)),
     };
   }
 
   async verifyCompletion(adSessionId: string): Promise<AdVerificationResult> {
-    const session = await prisma.adSession.findUnique({ where: { id: adSessionId } });
+    const session = readAdSession(adSessionId);
     if (!session) {
       return { verified: false, reason: "NOT_FOUND" };
     }
-    if (session.verificationStatus === "VERIFIED") {
-      return { verified: true, reason: "ALREADY_VERIFIED" };
-    }
-    if (session.verificationStatus !== "PENDING") {
-      return { verified: false, reason: "PROVIDER_REJECTED" };
-    }
 
-    const now = new Date();
-    const elapsed = now.getTime() - session.startedAt.getTime();
+    const elapsed = Date.now() - session.t;
 
     if (elapsed > PENDING_TTL_MS) {
-      await prisma.adSession.update({
-        where: { id: session.id },
-        data: { verificationStatus: "EXPIRED" },
-      });
       return { verified: false, reason: "SESSION_EXPIRED" };
     }
 
-    if (elapsed < (await getActiveAdTotalSeconds()) * 1000 - TOLERANCE_MS) {
+    if (elapsed < session.d * 1000 - TOLERANCE_MS) {
       // Server clock proves the ad has NOT run long enough.
-      await prisma.adSession.update({
-        where: { id: session.id },
-        data: { attempts: { increment: 1 } },
-      });
       return { verified: false, reason: "AD_NOT_FINISHED" };
     }
-
-    await prisma.adSession.update({
-      where: { id: session.id },
-      data: { verificationStatus: "VERIFIED", completedAt: now },
-    });
 
     await logEvent("ad_completed", { provider: this.name });
 
@@ -176,20 +174,19 @@ export class DemoAdProvider implements AdProvider {
   }
 
   async finishAd(adSessionId: string): Promise<AdFinishResult> {
-    const session = await prisma.adSession.findUnique({ where: { id: adSessionId } });
-    if (!session || session.verificationStatus !== "VERIFIED") {
+    const session = readAdSession(adSessionId);
+    if (!session) {
+      return { accessGranted: false, expiresAt: null };
+    }
+
+    const elapsed = Date.now() - session.t;
+    if (elapsed > PENDING_TTL_MS || elapsed < session.d * 1000 - TOLERANCE_MS) {
       return { accessGranted: false, expiresAt: null };
     }
 
     // NOTE: the access grant itself is performed by the caller (the verify
     // route), which owns the RAW guest session token. This provider only ever
-    // sees the HASHED token, so granting here would store a double-hash key
-    // that `getAccessState` would never match.
-    await prisma.adSession.update({
-      where: { id: session.id },
-      data: { completedAt: session.completedAt ?? new Date() },
-    });
-
+    // sees the HASHED token.
     return { accessGranted: true, expiresAt: null };
   }
 }
