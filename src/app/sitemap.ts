@@ -25,7 +25,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   }));
 
   const categoryRoutes = CATEGORY_META.map((c) => ({
-    url: `\${SITE_URL}/explore?category=${c.key}`,
+    url: `${SITE_URL}/explore?category=${c.key}`,
     lastModified: new Date(),
     changeFrequency: "weekly" as const,
     priority: 0.6,
